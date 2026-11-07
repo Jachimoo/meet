@@ -250,6 +250,10 @@ class LiveKitEventsService:
 
         Egress ended is sent with one of these statuses:
         EGRESS_COMPLETE, EGRESS_FAILED, EGRESS_ABORTED, EGRESS_LIMIT_REACHED
+
+        The room's metadata is cleaned up, the metadata collector's dispatch
+        deleted and participants notified on the LiveKit cluster recording the
+        room, even once the room was placed elsewhere.
         """
 
         # Fetch recording
@@ -278,7 +282,9 @@ class LiveKitEventsService:
         try:
             room_name = str(recording.room.id)
             RoomManagement.update_metadata(
-                room_name, remove_keys=["recording_mode", "recording_status"]
+                room_name,
+                remove_keys=["recording_mode", "recording_status"],
+                cluster=recording.get_livekit_cluster(),
             )
         except RoomNotFoundException:
             logger.info(

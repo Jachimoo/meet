@@ -496,6 +496,7 @@ class RoomViewSet(  # pylint: disable=too-many-public-methods
                     room=room,
                     mode=mode,
                     options=options_data,
+                    livekit_cluster=PlacementService.cluster_for(str(room.id)).name,
                 )
                 recording.grant_initial_accesses(starter=self.request.user)
 
@@ -513,7 +514,9 @@ class RoomViewSet(  # pylint: disable=too-many-public-methods
                 status=drf_status.HTTP_409_CONFLICT,
             )
 
-        worker_service = get_worker_service(mode=recording.mode)
+        worker_service = get_worker_service(
+            mode=recording.mode, cluster=recording.get_livekit_cluster()
+        )
         worker_manager = WorkerServiceMediator(worker_service=worker_service)
 
         try:
@@ -567,7 +570,9 @@ class RoomViewSet(  # pylint: disable=too-many-public-methods
 
         self.audit_target = recording
 
-        worker_service = get_worker_service(mode=recording.mode)
+        worker_service = get_worker_service(
+            mode=recording.mode, cluster=recording.get_livekit_cluster()
+        )
         worker_manager = WorkerServiceMediator(worker_service=worker_service)
 
         try:
