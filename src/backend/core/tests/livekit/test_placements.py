@@ -4,15 +4,31 @@ import json
 import logging
 from unittest import mock
 
-import pytest
+from django.db.models import F
+from django.utils import timezone
 
+import aiohttp
+import pytest
+from livekit.api import TwirpError
+from livekit.protocol.models import Room as LiveKitRoom  # pylint: disable=E0611
+from livekit.protocol.room import CreateRoomRequest  # pylint: disable=E0611
+
+from core import utils
 from core.factories import RoomFactory
 from core.livekit.clusters import get_default_livekit_cluster
-from core.livekit.exceptions import NoCandidateLiveKitClusterError
-from core.livekit.placements import PlacementService
+from core.livekit.exceptions import (
+    LiveKitRoomCreationError,
+    NoCandidateLiveKitClusterError,
+    PlacementChangedError,
+)
+from core.livekit.placements import (
+    PLACEMENT_CREATION_ATTEMPTS,
+    PLACEMENT_UPDATE_ATTEMPTS,
+    PlacementService,
+)
 from core.livekit.strategies import PlacementContext, WeightedRandomStrategy
 from core.models import Placement
-from core.tests.utils import livekit_cluster_entry
+from core.tests.utils import CREATED_LIVEKIT_ROOM_SID, livekit_cluster_entry
 
 pytestmark = pytest.mark.django_db
 
@@ -202,3 +218,478 @@ def placed_and_deleted_meanwhile(times):
         return created
 
     return side_effect
+
+
+def picking(cluster):
+    """Patch the default placement strategy to pick a cluster."""
+    return mock.patch.object(
+        WeightedRandomStrategy, "choose", autospec=True, return_value=cluster
+    )
+
+
+@pytest.mark.parametrize("registered", (True, False))
+def test_place_new_room(
+    registered, two_livekit_clusters, fake_livekit_room_creation, caplog
+):
+    """A LiveKit room without placement is placed on the cluster the placement
+    strategy picks, knowing the room it is named after, if any, and created
+    there: its placement records its SID."""
+    paris, lyon = two_livekit_clusters
+    room = RoomFactory() if registered else None
+    room_name = str(room.id) if registered else "my-room"
+    fake_livekit_room_creation.return_value = "RM_new"
+
+    with (
+        picking(lyon) as choose,
+        caplog.at_level(logging.INFO, logger="core.livekit.placements"),
+    ):
+        cluster = PlacementService.place(room_name, room)
+
+    assert cluster == lyon
+    choose.assert_called_once_with(
+        mock.ANY, (paris, lyon), PlacementContext(room_name=room_name, room=room)
+    )
+    fake_livekit_room_creation.assert_called_once_with(room_name, lyon)
+    placement = Placement.objects.get()
+    assert placement.room_name == room_name
+    assert placement.room == room
+    assert placement.cluster == "lyon"
+    assert placement.sid == "RM_new"
+    assert placement.epoch == 0
+    assert placement.absent_since is None
+    assert f"Placed LiveKit room {room_name} on LiveKit cluster lyon" in caplog.text
+
+
+def test_place_placed_room(two_livekit_clusters, fake_livekit_room_creation):
+    """A placed LiveKit room is created again on the cluster of its placement,
+    without asking the placement strategy: its placement records the SID
+    returned, and that its LiveKit room is no longer absent."""
+    _paris, lyon = two_livekit_clusters
+    room = RoomFactory()
+    placement = Placement.objects.create(
+        room_name=str(room.id),
+        room=room,
+        cluster="lyon",
+        sid="RM_old",
+        epoch=2,
+        absent_since=timezone.now(),
+    )
+    fake_livekit_room_creation.return_value = "RM_new"
+
+    with mock.patch.object(WeightedRandomStrategy, "choose") as choose:
+        cluster = PlacementService.place(str(room.id), room)
+
+    assert cluster == lyon
+    choose.assert_not_called()
+    fake_livekit_room_creation.assert_called_once_with(str(room.id), lyon)
+    placed = Placement.objects.get()
+    assert placed.pk == placement.pk
+    assert placed.sid == "RM_new"
+    assert placed.absent_since is None
+    assert placed.epoch == 2
+    assert placed.updated_at > placement.updated_at
+
+
+def test_place_twice(two_livekit_clusters, fake_livekit_room_creation):
+    """A LiveKit room placed by a first call keeps its placement on the next
+    ones, which do not ask the placement strategy."""
+    _paris, lyon = two_livekit_clusters
+
+    with picking(lyon) as choose:
+        clusters = [PlacementService.place("my-room") for _call in range(2)]
+
+    assert clusters == [lyon, lyon]
+    choose.assert_called_once()
+    assert fake_livekit_room_creation.call_args_list == [mock.call("my-room", lyon)] * 2
+    assert Placement.objects.get().cluster == "lyon"
+
+
+def test_place_on_cluster_weighing_zero(settings, fake_livekit_room_creation):
+    """A LiveKit room placed on a cluster that receives no new placements stays
+    there."""
+    settings.LIVEKIT_CLUSTERS = json.dumps(
+        [livekit_cluster_entry("paris"), livekit_cluster_entry("lyon", weight=0)]
+    )
+    Placement.objects.create(room_name="my-room", cluster="lyon")
+
+    assert PlacementService.place("my-room").name == "lyon"
+    assert Placement.objects.get().cluster == "lyon"
+    fake_livekit_room_creation.assert_called_once()
+
+
+def test_place_concurrently(two_livekit_clusters, fake_livekit_room_creation):
+    """Requests placing a LiveKit room at the same time all end on the one
+    placement created first, whatever the placement strategy picked for each.
+
+    Here, while the strategy picks Paris for a first request, a second one
+    places the LiveKit room on Lyon."""
+    paris, lyon = two_livekit_clusters
+    picks = iter((paris, lyon))
+    concurrent_clusters = []
+
+    def choose(_strategy, _candidates, context):
+        pick = next(picks)
+        if pick == paris:
+            concurrent_clusters.append(PlacementService.place(context.room_name))
+        return pick
+
+    with mock.patch.object(
+        WeightedRandomStrategy, "choose", autospec=True, side_effect=choose
+    ):
+        cluster = PlacementService.place("my-room")
+
+    assert cluster == lyon
+    assert concurrent_clusters == [lyon]
+    placement = Placement.objects.get()
+    assert placement.cluster == "lyon"
+    assert placement.sid == CREATED_LIVEKIT_ROOM_SID
+    assert fake_livekit_room_creation.call_args_list == [mock.call("my-room", lyon)] * 2
+
+
+def test_place_placed_meanwhile_creation_failure(
+    two_livekit_clusters, fake_livekit_room_creation
+):
+    """A placement another request created while this one placed the LiveKit
+    room stays when its cluster fails to create the LiveKit room: credentials
+    may have been handed out for it."""
+    paris, lyon = two_livekit_clusters
+    fake_livekit_room_creation.side_effect = LiveKitRoomCreationError("Timed out")
+    bulk_create = Placement.objects.bulk_create
+
+    def placed_meanwhile(objs, **kwargs):
+        Placement.objects.create(room_name=objs[0].room_name, cluster="paris")
+        return bulk_create(objs, **kwargs)
+
+    with (
+        picking(lyon),
+        mock.patch.object(
+            Placement.objects, "bulk_create", side_effect=placed_meanwhile
+        ),
+        pytest.raises(LiveKitRoomCreationError),
+    ):
+        PlacementService.place("my-room")
+
+    fake_livekit_room_creation.assert_called_once_with("my-room", paris)
+    assert Placement.objects.get().cluster == "paris"
+
+
+def test_place_new_room_creation_failure(
+    two_livekit_clusters, fake_livekit_room_creation, caplog
+):
+    """A placement created by a call whose cluster fails to create the LiveKit
+    room is deleted, so that the next call may place the LiveKit room on
+    another cluster."""
+    paris, lyon = two_livekit_clusters
+    fake_livekit_room_creation.side_effect = LiveKitRoomCreationError("Timed out")
+
+    with (
+        picking(lyon),
+        caplog.at_level(logging.INFO, logger="core.livekit.placements"),
+        pytest.raises(LiveKitRoomCreationError, match="Timed out"),
+    ):
+        PlacementService.place("my-room")
+
+    fake_livekit_room_creation.assert_called_once_with("my-room", lyon)
+    assert not Placement.objects.exists()
+    assert (
+        "Deleted the placement of LiveKit room my-room on LiveKit cluster lyon, "
+        "which failed to create it"
+    ) in caplog.text
+
+    fake_livekit_room_creation.side_effect = None
+    with picking(paris):
+        assert PlacementService.place("my-room") == paris
+    assert Placement.objects.get().cluster == "paris"
+
+
+@pytest.mark.usefixtures("two_livekit_clusters")
+@pytest.mark.parametrize("sid", ("", "RM_old"))
+def test_place_placed_room_creation_failure(sid, fake_livekit_room_creation):
+    """The placement of a LiveKit room placed earlier stays when its cluster
+    fails to create the LiveKit room: credentials may have been handed out for
+    it, or be about to."""
+    placement = Placement.objects.create(room_name="my-room", cluster="lyon", sid=sid)
+    fake_livekit_room_creation.side_effect = LiveKitRoomCreationError("Timed out")
+
+    with pytest.raises(LiveKitRoomCreationError):
+        PlacementService.place("my-room")
+
+    kept_placement = Placement.objects.get()
+    assert kept_placement.cluster == "lyon"
+    assert kept_placement.sid == sid
+    assert kept_placement.updated_at == placement.updated_at
+
+
+def change_during_first_creation(**changes):
+    """Return a fake LiveKit room creation during the first of which the
+    placement of the LiveKit room is updated with these changes, or deleted
+    without any."""
+    sids = iter(("RM_first", "RM_second"))
+
+    def create_livekit_room(room_name, _cluster):
+        sid = next(sids)
+        if sid == "RM_first":
+            placements = Placement.objects.filter(room_name=room_name)
+            if changes:
+                placements.update(**changes)
+            else:
+                placements.delete()
+        return sid
+
+    return create_livekit_room
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected_cluster", "expected_epoch"),
+    (
+        pytest.param({"sid": "RM_other"}, "lyon", 0, id="sid"),
+        pytest.param({"epoch": 1}, "lyon", 1, id="epoch"),
+        pytest.param(
+            {"cluster": "paris", "previous_cluster": "lyon", "epoch": 1},
+            "paris",
+            1,
+            id="relocated",
+        ),
+        pytest.param({}, "paris", 0, id="deleted"),
+    ),
+)
+def test_place_changed_meanwhile(
+    changes,
+    expected_cluster,
+    expected_epoch,
+    two_livekit_clusters,
+    fake_livekit_room_creation,
+):
+    """A placement that changed while its cluster created the LiveKit room is
+    read again, and the LiveKit room created once more where it now says, or
+    placed again when it is gone."""
+    paris, lyon = two_livekit_clusters
+    Placement.objects.create(room_name="my-room", cluster="lyon")
+    fake_livekit_room_creation.side_effect = change_during_first_creation(**changes)
+
+    with picking(paris):
+        cluster = PlacementService.place("my-room")
+
+    assert cluster.name == expected_cluster
+    assert fake_livekit_room_creation.call_args_list == [
+        mock.call("my-room", lyon),
+        mock.call("my-room", cluster),
+    ]
+    placement = Placement.objects.get()
+    assert placement.cluster == expected_cluster
+    assert placement.epoch == expected_epoch
+    assert placement.sid == "RM_second"
+
+
+@pytest.mark.parametrize("sid", ("", "RM_earlier"))
+@pytest.mark.parametrize("absent", (False, True))
+def test_place_given_the_created_sid_meanwhile(
+    sid,
+    absent,
+    two_livekit_clusters,
+    fake_livekit_room_creation,
+    django_assert_num_queries,
+):
+    """A placement given, while its cluster created the LiveKit room, the very
+    SID the cluster returns, as by another request joining at the same time,
+    is the one credentials are handed out for: it is not read again, nor the
+    LiveKit room created once more, and it is no longer absent."""
+    _paris, lyon = two_livekit_clusters
+    Placement.objects.create(room_name="my-room", cluster="lyon", sid=sid)
+    fake_livekit_room_creation.side_effect = change_during_first_creation(
+        sid="RM_first", absent_since=timezone.now() if absent else None
+    )
+
+    placement_read = 1
+    change_meanwhile = 1
+    sid_update = 1
+    with django_assert_num_queries(placement_read + change_meanwhile + sid_update):
+        cluster = PlacementService.place("my-room")
+
+    assert cluster == lyon
+    fake_livekit_room_creation.assert_called_once_with("my-room", lyon)
+    placement = Placement.objects.get()
+    assert placement.cluster == "lyon"
+    assert placement.epoch == 0
+    assert placement.sid == "RM_first"
+    assert placement.absent_since is None
+
+
+def test_place_keeps_changing(two_livekit_clusters, fake_livekit_room_creation, caplog):
+    """A placement that changes again while its cluster creates the LiveKit room
+    once more is left as it is: no credentials can be handed out for now."""
+    _paris, lyon = two_livekit_clusters
+    Placement.objects.create(room_name="my-room", cluster="lyon")
+
+    def bump_epoch_each_time(room_name, _cluster):
+        Placement.objects.filter(room_name=room_name).update(epoch=F("epoch") + 1)
+        return "RM_new"
+
+    fake_livekit_room_creation.side_effect = bump_epoch_each_time
+
+    with (
+        caplog.at_level(logging.WARNING, logger="core.livekit.placements"),
+        pytest.raises(PlacementChangedError, match="kept changing"),
+    ):
+        PlacementService.place("my-room")
+
+    assert (
+        fake_livekit_room_creation.call_args_list
+        == [mock.call("my-room", lyon)] * PLACEMENT_UPDATE_ATTEMPTS
+    )
+    placement = Placement.objects.get()
+    assert placement.epoch == PLACEMENT_UPDATE_ATTEMPTS
+    assert placement.sid == ""
+    assert (
+        "Placement of LiveKit room my-room kept changing while its LiveKit room "
+        "was created"
+    ) in caplog.text
+
+
+def test_place_on_unregistered_cluster(
+    two_livekit_clusters, fake_livekit_room_creation, caplog
+):
+    """A LiveKit room placed on a cluster since removed from the registry is
+    placed again, with a warning."""
+    _paris, lyon = two_livekit_clusters
+    unregistered = Placement.objects.create(
+        room_name="my-room", cluster="lille", sid="RM_old"
+    )
+
+    with (
+        picking(lyon),
+        caplog.at_level(logging.WARNING, logger="core.livekit.placements"),
+    ):
+        assert PlacementService.place("my-room") == lyon
+
+    placement = Placement.objects.get()
+    assert placement.pk != unregistered.pk
+    assert placement.cluster == "lyon"
+    assert placement.sid == CREATED_LIVEKIT_ROOM_SID
+    fake_livekit_room_creation.assert_called_once_with("my-room", lyon)
+    assert (
+        "LiveKit room my-room is placed on LiveKit cluster lille, which is not "
+        "registered: placing it again"
+    ) in caplog.text
+
+
+def test_place_on_unregistered_cluster_attempts_are_bounded(
+    two_livekit_clusters, fake_livekit_room_creation
+):
+    """A LiveKit room that other requests keep placing on clusters missing from
+    the registry is not placed after a few attempts."""
+    _paris, lyon = two_livekit_clusters
+    bulk_create = Placement.objects.bulk_create
+
+    def placed_on_unregistered_cluster_meanwhile(objs, **kwargs):
+        Placement.objects.create(room_name=objs[0].room_name, cluster="lille")
+        return bulk_create(objs, **kwargs)
+
+    with (
+        picking(lyon),
+        mock.patch.object(
+            Placement.objects,
+            "bulk_create",
+            side_effect=placed_on_unregistered_cluster_meanwhile,
+        ) as patched_bulk_create,
+        pytest.raises(PlacementChangedError),
+    ):
+        PlacementService.place("my-room")
+
+    assert patched_bulk_create.call_count == PLACEMENT_CREATION_ATTEMPTS
+    assert not Placement.objects.exists()
+    fake_livekit_room_creation.assert_not_called()
+
+
+def test_place_placed_and_deleted_meanwhile_attempts_are_bounded(
+    fake_livekit_room_creation,
+):
+    """A LiveKit room whose placements by other requests keep vanishing before
+    being read back is not placed after a few attempts."""
+    with (
+        mock.patch.object(
+            Placement.objects,
+            "bulk_create",
+            side_effect=placed_and_deleted_meanwhile(PLACEMENT_CREATION_ATTEMPTS),
+        ) as bulk_create,
+        pytest.raises(PlacementChangedError),
+    ):
+        PlacementService.place("my-room")
+
+    assert bulk_create.call_count == PLACEMENT_CREATION_ATTEMPTS
+    assert not Placement.objects.exists()
+    fake_livekit_room_creation.assert_not_called()
+
+
+def test_place_without_candidate(settings, fake_livekit_room_creation):
+    """A LiveKit room cannot be placed while no cluster may receive new
+    placements."""
+    settings.LIVEKIT_CLUSTERS = json.dumps([livekit_cluster_entry("paris", weight=0)])
+
+    with pytest.raises(NoCandidateLiveKitClusterError):
+        PlacementService.place("my-room")
+
+    assert not Placement.objects.exists()
+    fake_livekit_room_creation.assert_not_called()
+
+
+def livekit_client(create_room):
+    """Return a fake LiveKit API client whose room service creates rooms with
+    this mock."""
+    client = mock.MagicMock()
+    client.room.create_room = create_room
+    client.aclose = mock.AsyncMock()
+    return client
+
+
+@pytest.mark.real_livekit_room_creation
+@mock.patch.object(utils, "create_livekit_client")
+def test_create_livekit_room(create_livekit_client, two_livekit_clusters, settings):
+    """A LiveKit room is created on its cluster, without metadata, which would
+    replace a live LiveKit room's, and its SID is returned. The cluster is
+    given LIVEKIT_CREATE_ROOM_TIMEOUT_SECONDS to answer."""
+    settings.LIVEKIT_CREATE_ROOM_TIMEOUT_SECONDS = 5
+    _paris, lyon = two_livekit_clusters
+    create_room = mock.AsyncMock(return_value=LiveKitRoom(sid="RM_new", name="my-room"))
+    client = livekit_client(create_room)
+    create_livekit_client.return_value = client
+
+    assert PlacementService.create_livekit_room("my-room", lyon) == "RM_new"
+
+    create_livekit_client.assert_called_once_with(cluster=lyon, timeout=5)
+    create_room.assert_awaited_once_with(CreateRoomRequest(name="my-room"))
+    assert create_room.await_args.args[0].metadata == ""
+    client.aclose.assert_awaited_once()
+
+
+@pytest.mark.real_livekit_room_creation
+@pytest.mark.parametrize(
+    "error",
+    (
+        TwirpError("unavailable", "no node available", status=503),
+        TimeoutError(),
+        aiohttp.ClientConnectionError("Connection refused"),
+    ),
+)
+@mock.patch.object(utils, "create_livekit_client")
+def test_create_livekit_room_failure(
+    create_livekit_client, error, two_livekit_clusters, caplog
+):
+    """A cluster that cannot be reached, does not answer in time or answers with
+    an error fails to create the LiveKit room, which is logged."""
+    _paris, lyon = two_livekit_clusters
+    client = livekit_client(mock.AsyncMock(side_effect=error))
+    create_livekit_client.return_value = client
+
+    with (
+        caplog.at_level(logging.ERROR, logger="core.livekit.placements"),
+        pytest.raises(
+            LiveKitRoomCreationError,
+            match="LiveKit cluster lyon failed to create LiveKit room my-room",
+        ) as raised,
+    ):
+        PlacementService.create_livekit_room("my-room", lyon)
+
+    assert raised.value.__cause__ is error
+    client.aclose.assert_awaited_once()
+    assert "LiveKit cluster lyon failed to create LiveKit room my-room" in caplog.text

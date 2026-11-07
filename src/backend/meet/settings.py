@@ -862,6 +862,9 @@ class Base(Configuration):
     LIVEKIT_API_TIMEOUT_SECONDS = values.PositiveIntegerValue(
         10, environ_name="LIVEKIT_API_TIMEOUT_SECONDS", environ_prefix=None
     )
+    LIVEKIT_CREATE_ROOM_TIMEOUT_SECONDS = values.PositiveIntegerValue(
+        3, environ_name="LIVEKIT_CREATE_ROOM_TIMEOUT_SECONDS", environ_prefix=None
+    )
     # Regex to filter webhook events by room name. Only matching events are processed.
     LIVEKIT_WEBHOOK_EVENTS_FILTER_REGEX = values.Value(
         None, environ_name="LIVEKIT_WEBHOOK_EVENTS_FILTER_REGEX", environ_prefix=None
@@ -1693,8 +1696,12 @@ class Base(Configuration):
         cls._configure_database_pool()
         cls._check_livekit_clusters()
 
-        if cls.LIVEKIT_API_TIMEOUT_SECONDS < 1:
-            raise ValueError("LIVEKIT_API_TIMEOUT_SECONDS must be at least 1")
+        for timeout_setting in (
+            "LIVEKIT_API_TIMEOUT_SECONDS",
+            "LIVEKIT_CREATE_ROOM_TIMEOUT_SECONDS",
+        ):
+            if getattr(cls, timeout_setting) < 1:
+                raise ValueError(f"{timeout_setting} must be at least 1")
 
         if (
             cls.SUMMARY_SERVICE_VERSION == 1
