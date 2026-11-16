@@ -52,6 +52,7 @@ and this project adheres to
 - ♿️(frontend) use a heading for every connection test card title
 - ♿️(frontend) put the ProConnect link label inside the link
 - ⚡️(frontend) animate floating reactions without rendering each frame
+- 🐛(frontend) subscribe useRoomData to the query cache
 
 ## [1.37.0] - 2026-11-01
 
